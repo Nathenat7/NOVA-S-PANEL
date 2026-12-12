@@ -9,6 +9,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using NAudio.CoreAudioApi;
 using LibreHardwareMonitor.Hardware;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.WinForms;
 
 var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
@@ -377,37 +379,116 @@ app.MapPost("/api/audio/output/mute", AudioControl.SetOutputMute);
 app.MapPost("/api/audio/microphone/volume", AudioControl.SetMicrophoneVolume);
 app.MapPost("/api/audio/microphone/mute", AudioControl.SetMicrophoneMute);
 
-// Au lancement de l'application installée, ouvrir le panneau dans le navigateur.
-if (!args.Contains("--no-browser"))
+// Vraie application Windows indépendante : fenêtre propre, sans navigateur.
+using var singleInstance = new Mutex(true, "NOVAS-PANEL-SINGLE-INSTANCE", out var isFirstInstance);
+if (!isFirstInstance)
 {
-    app.Lifetime.ApplicationStarted.Register(() =>
-    {
-        try
-        {
-            Process.Start(new ProcessStartInfo("http://localhost:5073/widgets")
-            {
-                UseShellExecute = true
-            });
-        }
-        catch { }
-    });
+    return;
 }
 
-try
+var serverTask = Task.Run(() =>
 {
-    app.Run("http://0.0.0.0:5073");
-}
-catch (IOException)
-{
-    // Le panneau tourne déjà : rouvrir simplement sa page au lieu de planter.
     try
     {
-        Process.Start(new ProcessStartInfo("http://localhost:5073/widgets")
-        {
-            UseShellExecute = true
-        });
+        app.Run("http://0.0.0.0:5073");
     }
-    catch { }
+    catch (IOException)
+    {
+        // Port déjà pris : la fenêtre affichera le panneau existant.
+    }
+});
+
+ApplicationConfiguration.Initialize();
+Application.Run(new NovaPanelForm());
+await serverTask;
+
+public sealed class NovaPanelForm : Form
+{
+    private readonly WebView2 _webView = new() { Dock = DockStyle.Fill };
+    private readonly NotifyIcon _trayIcon = new();
+    private bool _reallyClose;
+
+    public NovaPanelForm()
+    {
+        Text = "NOVA'S PANEL";
+        Width = 1280;
+        Height = 860;
+        MinimumSize = new Size(900, 620);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(8, 9, 16);
+
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "nova-logo.ico");
+        if (File.Exists(iconPath))
+        {
+            Icon = new Icon(iconPath);
+            _trayIcon.Icon = new Icon(iconPath);
+        }
+        else
+        {
+            _trayIcon.Icon = SystemIcons.Application;
+        }
+
+        Controls.Add(_webView);
+        Load += async (_, _) => await InitializeWebViewAsync();
+
+        _trayIcon.Text = "NOVA'S PANEL";
+        _trayIcon.Visible = true;
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Ouvrir NOVA'S PANEL", null, (_, _) => ShowPanel());
+        menu.Items.Add("Quitter", null, (_, _) =>
+        {
+            _reallyClose = true;
+            _trayIcon.Visible = false;
+            Close();
+        });
+        _trayIcon.ContextMenuStrip = menu;
+        _trayIcon.DoubleClick += (_, _) => ShowPanel();
+    }
+
+    private async Task InitializeWebViewAsync()
+    {
+        await _webView.EnsureCoreWebView2Async();
+        _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+        _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            try
+            {
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
+                var response = await client.GetAsync("http://localhost:5073/api/status");
+                if (response.IsSuccessStatusCode) break;
+            }
+            catch
+            {
+                await Task.Delay(250);
+            }
+        }
+
+        _webView.Source = new Uri("http://localhost:5073/widgets");
+    }
+
+    private void ShowPanel()
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_reallyClose)
+        {
+            e.Cancel = true;
+            Hide();
+            _trayIcon.ShowBalloonTip(2500, "NOVA'S PANEL",
+                "Le panneau continue de tourner ici. Double-clique pour le rouvrir, clic droit pour quitter.",
+                ToolTipIcon.Info);
+            return;
+        }
+
+        base.OnFormClosing(e);
+    }
 }
 
 public sealed class ActionRequest

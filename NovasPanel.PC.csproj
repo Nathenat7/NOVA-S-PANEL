@@ -1,11 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <!-- Vraie application Windows : pas de fenêtre noire, icône NOVA -->
+    <!-- Vraie application Windows indépendante : fenêtre propre, pas de navigateur, pas de console -->
     <OutputType>WinExe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>nova-logo.ico</ApplicationIcon>
     <AssemblyName>NOVAS-PANEL</AssemblyName>
     <RootNamespace>NovasPanel.PC</RootNamespace>
@@ -15,6 +16,7 @@
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="System.Drawing.Common" Version="10.0.15" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
   </ItemGroup>
 
   <ItemGroup>
