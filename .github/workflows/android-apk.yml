@@ -1,0 +1,48 @@
+name: Application Android (.apk)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Installer Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Construire l'APK
+        working-directory: android
+        run: gradle assembleDebug --stacktrace
+
+      - name: Renommer l'APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk NOVAS-PANEL.apk
+
+      - name: Envoyer l'APK en artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVAS-PANEL-apk
+          path: NOVAS-PANEL.apk
+          if-no-files-found: error
+
+      - name: Créer la Release sur un tag
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: NOVAS-PANEL.apk
