@@ -1,12 +1,134 @@
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using NAudio.CoreAudioApi;
 using LibreHardwareMonitor.Hardware;
 
 var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
+
+// Sécurisation téléphone : si un code PIN est activé depuis le PC,
+// les actions sensibles (POST /api/...) exigent un appareil déverrouillé.
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path.Value ?? "";
+    var isSensitivePost =
+        HttpMethods.IsPost(context.Request.Method) &&
+        path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) &&
+        !path.Equals("/api/security/login", StringComparison.OrdinalIgnoreCase) &&
+        !path.Equals("/api/security/pin", StringComparison.OrdinalIgnoreCase) &&
+        !path.Equals("/api/pairing/claim", StringComparison.OrdinalIgnoreCase);
+
+    if (isSensitivePost && PanelSecurity.PinEnabled && !PanelSecurity.IsAuthenticated(context) &&
+        !PanelPairing.IsPaired(context))
+    {
+        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        await context.Response.WriteAsJsonAsync(new
+        {
+            success = false,
+            pinRequired = true,
+            message = "Code PIN requis pour contrôler le panneau depuis cet appareil."
+        });
+        return;
+    }
+
+    await next();
+});
+
+app.MapGet("/api/security/status", (HttpContext context) => Results.Ok(new
+{
+    success = true,
+    pinEnabled = PanelSecurity.PinEnabled,
+    authenticated = PanelSecurity.IsAuthenticated(context)
+}));
+
+app.MapPost("/api/security/login", (HttpContext context, PinRequest? request) =>
+{
+    if (!PanelSecurity.PinEnabled)
+        return Results.Ok(new { success = true, message = "Aucun code PIN activé." });
+
+    if (!PanelSecurity.TryLogin(context, request?.Pin, out var message))
+        return Results.Json(new { success = false, message }, statusCode: StatusCodes.Status401Unauthorized);
+
+    return Results.Ok(new { success = true, message });
+});
+
+// Le PIN ne peut être défini ou désactivé que depuis le PC lui-même (localhost).
+app.MapPost("/api/security/pin", (HttpContext context, PinRequest? request) =>
+{
+    var remote = context.Connection.RemoteIpAddress;
+    if (remote is null || !IPAddress.IsLoopback(remote))
+        return Results.Json(new
+        {
+            success = false,
+            message = "Le code PIN ne peut être modifié que depuis le PC, sur localhost."
+        }, statusCode: StatusCodes.Status403Forbidden);
+
+    if (!PanelSecurity.TrySetPin(request?.Pin, out var message))
+        return Results.BadRequest(new { success = false, message });
+
+    return Results.Ok(new { success = true, message });
+});
+
+// Appairage téléphone <-> PC : code temporaire généré sur le PC (localhost),
+// saisi sur le téléphone, appareil ensuite reconnu 90 jours et révocable.
+app.MapPost("/api/pairing/code", (HttpContext context) =>
+{
+    var remote = context.Connection.RemoteIpAddress;
+    if (remote is null || !IPAddress.IsLoopback(remote))
+        return Results.Json(new { success = false, message = "Le code d'appairage ne peut être généré que depuis le PC." },
+            statusCode: StatusCodes.Status403Forbidden);
+    var (code, expires) = PanelPairing.CreateCode();
+    var port = context.Connection.LocalPort;
+    var urls = NetworkInterface.GetAllNetworkInterfaces()
+        .Where(nic => nic.OperationalStatus == OperationalStatus.Up &&
+                      nic.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+        .SelectMany(nic => nic.GetIPProperties().UnicastAddresses)
+        .Where(address => address.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        .Select(address => $"http://{address.Address}:{port}/widgets?pair={code}")
+        .Distinct()
+        .ToList();
+    return Results.Ok(new { success = true, code, expiresAt = expires, urls });
+});
+
+app.MapPost("/api/pairing/claim", (HttpContext context, PairingClaimRequest? request) =>
+{
+    if (!PanelPairing.TryClaim(context, request?.Code, request?.Name, out var message))
+        return Results.Json(new { success = false, message }, statusCode: StatusCodes.Status401Unauthorized);
+    return Results.Ok(new { success = true, message });
+});
+
+app.MapGet("/api/pairing/status", (HttpContext context) => Results.Ok(new
+{
+    success = true,
+    paired = PanelPairing.IsPaired(context),
+    deviceName = PanelPairing.DeviceName(context)
+}));
+
+app.MapGet("/api/pairing/devices", (HttpContext context) =>
+{
+    var remote = context.Connection.RemoteIpAddress;
+    if (remote is null || !IPAddress.IsLoopback(remote))
+        return Results.Json(new { success = false, message = "Liste réservée au PC." },
+            statusCode: StatusCodes.Status403Forbidden);
+    return Results.Ok(new { success = true, devices = PanelPairing.ListDevices() });
+});
+
+app.MapPost("/api/pairing/revoke", (HttpContext context, PairingRevokeRequest? request) =>
+{
+    var remote = context.Connection.RemoteIpAddress;
+    if (remote is null || !IPAddress.IsLoopback(remote))
+        return Results.Json(new { success = false, message = "Révocation réservée au PC." },
+            statusCode: StatusCodes.Status403Forbidden);
+    var removed = PanelPairing.Revoke(request?.Id);
+    return Results.Ok(new { success = removed, message = removed ? "Appareil révoqué." : "Appareil introuvable." });
+});
 
 // NOVA'S PANEL — API et pages
 app.MapGet("/", () => Results.Content(Dashboard.Home, "text/html; charset=utf-8"));
@@ -14,6 +136,24 @@ app.MapGet("/commands", () => Results.Content(Dashboard.Commands, "text/html; ch
 app.MapGet("/audio", () => Results.Content(Dashboard.Audio, "text/html; charset=utf-8"));
 
 app.MapGet("/widgets", () => Results.Content(DashboardWidgets.Page, "text/html; charset=utf-8"));
+
+static IResult ServeNovaAsset(string fileName)
+{
+    string[] candidates =
+    {
+        Path.Combine(Directory.GetCurrentDirectory(), fileName),
+        Path.Combine(AppContext.BaseDirectory, fileName)
+    };
+    foreach (string candidate in candidates)
+    {
+        if (File.Exists(candidate))
+            return Results.File(File.ReadAllBytes(candidate), "image/webp");
+    }
+    return Results.NotFound();
+}
+
+app.MapGet("/assets/nova-logo.webp", () => ServeNovaAsset("nova-logo.webp"));
+app.MapGet("/assets/nova-robot.webp", () => ServeNovaAsset("nova-robot.webp"));
 
 // Widget « Ouvrir une application » : chemin .exe/.lnk validé côté serveur,
 // aucun argument, aucune commande arbitraire.
@@ -23,6 +163,94 @@ app.MapPost("/api/widgets/open-app", (OpenAppRequest? request) =>
         return Results.BadRequest(new { success = false, message });
 
     return Results.Ok(new { success = true, message });
+});
+
+// Logo du widget app : vraie icône extraite du fichier .exe/.lnk du jeu ou de l'app.
+app.MapGet("/api/widgets/app-icon", (string? path) =>
+{
+    if (!PcActions.TryValidateAppPath(path, out var candidate, out _))
+        return Results.NotFound();
+
+    try
+    {
+        using var icon = Icon.ExtractAssociatedIcon(candidate);
+        if (icon is null)
+            return Results.NotFound();
+
+        using var bitmap = icon.ToBitmap();
+        using var stream = new MemoryStream();
+        bitmap.Save(stream, ImageFormat.Png);
+        return Results.File(stream.ToArray(), "image/png");
+    }
+    catch
+    {
+        return Results.NotFound();
+    }
+});
+
+// Jeux Steam installés sur le PC, détectés dans la bibliothèque Steam.
+app.MapGet("/api/steam/games", () =>
+{
+    var games = SteamLibrary.GetInstalledGames();
+    return Results.Ok(new
+    {
+        success = true,
+        steamFound = SteamLibrary.SteamPath is not null,
+        games = games.Select(g => new { appId = g.AppId, name = g.Name })
+    });
+});
+
+app.MapPost("/api/widgets/open-steam", (OpenSteamRequest? request) =>
+{
+    if (request is null || request.AppId <= 0)
+        return Results.BadRequest(new { success = false, message = "Jeu Steam invalide." });
+
+    var game = SteamLibrary.GetInstalledGames().FirstOrDefault(g => g.AppId == request.AppId);
+    if (game is null)
+        return Results.BadRequest(new
+        {
+            success = false,
+            message = "Ce jeu n'est pas détecté dans la bibliothèque Steam du PC."
+        });
+
+    try
+    {
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = "steam://rungameid/" + game.AppId,
+            UseShellExecute = true
+        });
+        return Results.Ok(new { success = true, message = game.Name + " lancé via Steam." });
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(title: "Lancement Steam impossible", detail: ex.Message);
+    }
+});
+
+// Logo du jeu Steam : icône extraite de l'exécutable principal du jeu.
+app.MapGet("/api/widgets/steam-icon", (int appId) =>
+{
+    var game = SteamLibrary.GetInstalledGames().FirstOrDefault(g => g.AppId == appId);
+    var exe = game is null ? null : SteamLibrary.FindGameExecutable(game);
+    if (exe is null)
+        return Results.NotFound();
+
+    try
+    {
+        using var icon = Icon.ExtractAssociatedIcon(exe);
+        if (icon is null)
+            return Results.NotFound();
+
+        using var bitmap = icon.ToBitmap();
+        using var stream = new MemoryStream();
+        bitmap.Save(stream, ImageFormat.Png);
+        return Results.File(stream.ToArray(), "image/png");
+    }
+    catch
+    {
+        return Results.NotFound();
+    }
 });
 
 app.MapGet("/api/monitor", () =>
@@ -44,7 +272,10 @@ app.MapGet("/api/monitor", () =>
             gpuTemperature = gpu.Temperature,
             gpuName = gpu.Name,
             download = network.Download,
-            upload = network.Upload
+            upload = network.Upload,
+            diskFreeGB = GetDiskFreeGB(),
+            diskTotalGB = GetDiskTotalGB(),
+            uptimeSeconds = Environment.TickCount64 / 1000
         });
     }
     catch (Exception ex)
@@ -53,10 +284,30 @@ app.MapGet("/api/monitor", () =>
     }
 });
 
+static double GetDiskFreeGB()
+{
+    try
+    {
+        var drive = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\");
+        return Math.Round(drive.AvailableFreeSpace / 1024d / 1024d / 1024d, 1);
+    }
+    catch { return 0; }
+}
+
+static double GetDiskTotalGB()
+{
+    try
+    {
+        var drive = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\");
+        return Math.Round(drive.TotalSize / 1024d / 1024d / 1024d, 1);
+    }
+    catch { return 0; }
+}
+
 app.MapGet("/api/status", () => Results.Ok(new
 {
     application = "NOVA'S PANEL",
-    version = "0.9.0",
+    version = "0.12.0",
     status = "online",
     computer = Environment.MachineName,
     system = RuntimeInformation.OSDescription,
@@ -138,6 +389,524 @@ public sealed class OpenAppRequest
     public string Path { get; set; } = "";
 }
 
+public sealed class OpenSteamRequest
+{
+    public int AppId { get; set; }
+}
+
+public sealed class PinRequest
+{
+    public string Pin { get; set; } = "";
+}
+
+public sealed class PairingClaimRequest
+{
+    public string? Code { get; set; }
+    public string? Name { get; set; }
+}
+
+public sealed class PairingRevokeRequest
+{
+    public string? Id { get; set; }
+}
+
+public static class PanelPairing
+{
+    private static readonly object Lock = new();
+    private static string? _pendingCode;
+    private static DateTime _pendingExpires;
+    private static readonly Dictionary<string, (int Attempts, DateTime WindowStart)> ClaimAttempts = new();
+    private static List<PairedDevice>? _devices;
+
+    private sealed class PairedDevice
+    {
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string TokenHash { get; set; } = "";
+        public DateTime PairedAt { get; set; }
+        public DateTime LastSeen { get; set; }
+    }
+
+    private static string FilePath =>
+        Path.Combine(AppContext.BaseDirectory, "novas-panel-pairing.json");
+
+    private static List<PairedDevice> Devices
+    {
+        get
+        {
+            if (_devices is not null) return _devices;
+            try
+            {
+                _devices = File.Exists(FilePath)
+                    ? System.Text.Json.JsonSerializer.Deserialize<List<PairedDevice>>(File.ReadAllText(FilePath)) ?? new()
+                    : new();
+            }
+            catch { _devices = new(); }
+            return _devices;
+        }
+    }
+
+    private static void Save()
+    {
+        try
+        {
+            File.WriteAllText(FilePath, System.Text.Json.JsonSerializer.Serialize(Devices));
+        }
+        catch { }
+    }
+
+    private static string Hash(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+
+    public static (string Code, DateTime ExpiresAt) CreateCode()
+    {
+        lock (Lock)
+        {
+            _pendingCode = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
+            _pendingExpires = DateTime.UtcNow.AddMinutes(5);
+            return (_pendingCode, _pendingExpires);
+        }
+    }
+
+    public static bool TryClaim(HttpContext context, string? code, string? name, out string message)
+    {
+        var ip = context.Connection.RemoteIpAddress?.ToString() ?? "inconnu";
+        lock (Lock)
+        {
+            var now = DateTime.UtcNow;
+            if (ClaimAttempts.TryGetValue(ip, out var entry) &&
+                now - entry.WindowStart < TimeSpan.FromMinutes(1) && entry.Attempts >= 5)
+            {
+                message = "Trop de tentatives. Réessaie dans une minute.";
+                return false;
+            }
+
+            var clean = (code ?? "").Trim();
+            if (_pendingCode is null || now > _pendingExpires ||
+                !CryptographicOperations.FixedTimeEquals(
+                    Encoding.UTF8.GetBytes(clean.PadRight(6)),
+                    Encoding.UTF8.GetBytes(_pendingCode)))
+            {
+                var attempts = ClaimAttempts.TryGetValue(ip, out var current) &&
+                               now - current.WindowStart < TimeSpan.FromMinutes(1)
+                    ? current.Attempts + 1 : 1;
+                ClaimAttempts[ip] = (attempts, attempts == 1 ? now : ClaimAttempts[ip].WindowStart);
+                message = "Code d'appairage incorrect ou expiré. Génère-en un nouveau sur le PC.";
+                return false;
+            }
+
+            ClaimAttempts.Remove(ip);
+            _pendingCode = null;
+            var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            var device = new PairedDevice
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Name = string.IsNullOrWhiteSpace(name) ? "Téléphone" : name.Trim()[..Math.Min(40, name.Trim().Length)],
+                TokenHash = Hash(token),
+                PairedAt = now,
+                LastSeen = now
+            };
+            Devices.Add(device);
+            Save();
+            context.Response.Cookies.Append("novas_paired", token, new CookieOptions
+            {
+                HttpOnly = true,
+                SameSite = SameSiteMode.Lax,
+                Expires = DateTimeOffset.UtcNow.AddDays(90),
+                Path = "/"
+            });
+            message = "Appareil appairé : " + device.Name + ". Bienvenue dans le panel !";
+            return true;
+        }
+    }
+
+    private static PairedDevice? Find(HttpContext context)
+    {
+        var token = context.Request.Cookies["novas_paired"];
+        if (string.IsNullOrEmpty(token)) return null;
+        lock (Lock)
+        {
+            var hash = Hash(token);
+            var device = Devices.FirstOrDefault(d =>
+                CryptographicOperations.FixedTimeEquals(
+                    Encoding.UTF8.GetBytes(d.TokenHash), Encoding.UTF8.GetBytes(hash)));
+            if (device is not null)
+            {
+                device.LastSeen = DateTime.UtcNow;
+                Save();
+            }
+            return device;
+        }
+    }
+
+    public static bool IsPaired(HttpContext context) => Find(context) is not null;
+
+    public static string? DeviceName(HttpContext context) => Find(context)?.Name;
+
+    public static object ListDevices()
+    {
+        lock (Lock)
+        {
+            return Devices.Select(d => new
+            {
+                id = d.Id,
+                name = d.Name,
+                pairedAt = d.PairedAt,
+                lastSeen = d.LastSeen
+            }).ToList();
+        }
+    }
+
+    public static bool Revoke(string? id)
+    {
+        lock (Lock)
+        {
+            var removed = Devices.RemoveAll(d => d.Id == id) > 0;
+            if (removed) Save();
+            return removed;
+        }
+    }
+}
+
+public static class PanelSecurity
+{
+    private static readonly object Lock = new();
+    private static readonly HashSet<string> Sessions = new();
+    private static readonly Dictionary<string, (int Attempts, DateTime WindowStart)> LoginAttempts = new();
+    private static string? _salt;
+    private static string? _hash;
+    private static bool _loaded;
+
+    private static string FilePath =>
+        Path.Combine(AppContext.BaseDirectory, "novas-panel-security.json");
+
+    public static bool PinEnabled
+    {
+        get
+        {
+            EnsureLoaded();
+            return !string.IsNullOrEmpty(_hash);
+        }
+    }
+
+    private static void EnsureLoaded()
+    {
+        lock (Lock)
+        {
+            if (_loaded) return;
+            _loaded = true;
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                var json = File.ReadAllText(FilePath);
+                using var document = System.Text.Json.JsonDocument.Parse(json);
+                _salt = document.RootElement.GetProperty("salt").GetString();
+                _hash = document.RootElement.GetProperty("hash").GetString();
+            }
+            catch
+            {
+                _salt = null;
+                _hash = null;
+            }
+        }
+    }
+
+    private static string ComputeHash(string salt, string pin)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(salt + ":" + pin));
+        return Convert.ToHexString(bytes);
+    }
+
+    public static bool TrySetPin(string? pin, out string message)
+    {
+        EnsureLoaded();
+        pin = (pin ?? "").Trim();
+        lock (Lock)
+        {
+            if (pin.Length == 0)
+            {
+                _salt = null;
+                _hash = null;
+                Sessions.Clear();
+                try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch { }
+                message = "Code PIN désactivé.";
+                return true;
+            }
+
+            if (pin.Length < 4 || pin.Length > 8 || !pin.All(char.IsDigit))
+            {
+                message = "Le code PIN doit contenir 4 à 8 chiffres.";
+                return false;
+            }
+
+            _salt = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            _hash = ComputeHash(_salt, pin);
+            Sessions.Clear();
+            try
+            {
+                File.WriteAllText(FilePath,
+                    "{\"salt\":\"" + _salt + "\",\"hash\":\"" + _hash + "\"}");
+            }
+            catch (Exception ex)
+            {
+                message = "PIN activé pour cette session, mais sauvegarde impossible : " + ex.Message;
+                return true;
+            }
+            message = "Code PIN activé. Les téléphones devront le saisir pour contrôler le PC.";
+            return true;
+        }
+    }
+
+    public static bool IsAuthenticated(HttpContext context)
+    {
+        if (!PinEnabled) return true;
+        var token = context.Request.Cookies["novas_session"];
+        if (string.IsNullOrEmpty(token)) return false;
+        lock (Lock)
+        {
+            return Sessions.Contains(token);
+        }
+    }
+
+    public static bool TryLogin(HttpContext context, string? pin, out string message)
+    {
+        EnsureLoaded();
+        var ip = context.Connection.RemoteIpAddress?.ToString() ?? "inconnu";
+        lock (Lock)
+        {
+            var now = DateTime.UtcNow;
+            if (LoginAttempts.TryGetValue(ip, out var entry) &&
+                now - entry.WindowStart < TimeSpan.FromMinutes(1) &&
+                entry.Attempts >= 5)
+            {
+                message = "Trop de tentatives. Réessaie dans une minute.";
+                return false;
+            }
+
+            var candidate = ComputeHash(_salt ?? "", (pin ?? "").Trim());
+            var ok = _hash is not null &&
+                     CryptographicOperations.FixedTimeEquals(
+                         Encoding.UTF8.GetBytes(candidate),
+                         Encoding.UTF8.GetBytes(_hash));
+
+            if (!ok)
+            {
+                var attempts = LoginAttempts.TryGetValue(ip, out var current) &&
+                               now - current.WindowStart < TimeSpan.FromMinutes(1)
+                    ? current.Attempts + 1
+                    : 1;
+                LoginAttempts[ip] = (attempts,
+                    attempts == 1 ? now : LoginAttempts[ip].WindowStart);
+                message = "Code PIN incorrect.";
+                return false;
+            }
+
+            LoginAttempts.Remove(ip);
+            var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            Sessions.Add(token);
+            context.Response.Cookies.Append("novas_session", token, new CookieOptions
+            {
+                HttpOnly = true,
+                SameSite = SameSiteMode.Lax,
+                Expires = DateTimeOffset.UtcNow.AddDays(30),
+                Path = "/"
+            });
+            message = "Appareil déverrouillé.";
+            return true;
+        }
+    }
+}
+
+public sealed record SteamGame(int AppId, string Name, string LibraryPath, string InstallDir);
+
+public static class SteamLibrary
+{
+    private static readonly string[] NonGameNames =
+    {
+        "Steamworks Common Redistributables",
+        "Proton",
+        "Steam Linux Runtime",
+        "SteamVR"
+    };
+
+    public static string? SteamPath => FindSteamPath();
+
+    private static string? FindSteamPath()
+    {
+        var fromRegistry = ReadSteamPathFromRegistry();
+        if (!string.IsNullOrWhiteSpace(fromRegistry) && Directory.Exists(fromRegistry))
+            return fromRegistry.Replace('/', '\\');
+
+        string[] candidates =
+        {
+            @"C:\Program Files (x86)\Steam",
+            @"C:\Program Files\Steam",
+            @"D:\Steam",
+            @"E:\Steam"
+        };
+        return candidates.FirstOrDefault(Directory.Exists);
+    }
+
+    private static string? ReadSteamPathFromRegistry()
+    {
+        const int HKEY_CURRENT_USER = unchecked((int)0x80000001);
+        const int KEY_READ = 0x20019;
+        IntPtr key = IntPtr.Zero;
+        try
+        {
+            if (RegOpenKeyEx(HKEY_CURRENT_USER, @"Software\Valve\Steam", 0, KEY_READ, out key) != 0)
+                return null;
+
+            var buffer = new StringBuilder(512);
+            var size = buffer.Capacity * 2;
+            if (RegQueryValueEx(key, "SteamPath", IntPtr.Zero, out _, buffer, ref size) != 0)
+                return null;
+
+            return buffer.ToString();
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (key != IntPtr.Zero)
+                RegCloseKey(key);
+        }
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegOpenKeyEx(int hKey, string subKey, int options, int access, out IntPtr result);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegQueryValueEx(IntPtr hKey, string valueName, IntPtr reserved, out int type, StringBuilder data, ref int size);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegCloseKey(IntPtr hKey);
+
+    private static List<string> GetLibraryPaths()
+    {
+        var libraries = new List<string>();
+        var steam = SteamPath;
+        if (steam is null)
+            return libraries;
+
+        libraries.Add(steam);
+        var vdf = Path.Combine(steam, "steamapps", "libraryfolders.vdf");
+        try
+        {
+            if (File.Exists(vdf))
+            {
+                var text = File.ReadAllText(vdf);
+                foreach (Match match in Regex.Matches(text, "\"path\"\\s+\"([^\"]+)\""))
+                {
+                    var path = match.Groups[1].Value.Replace(@"\\", @"\");
+                    if (Directory.Exists(path) &&
+                        !libraries.Contains(path, StringComparer.OrdinalIgnoreCase))
+                        libraries.Add(path);
+                }
+            }
+        }
+        catch
+        {
+            // Bibliothèque principale seule si le fichier est illisible.
+        }
+        return libraries;
+    }
+
+    public static List<SteamGame> GetInstalledGames()
+    {
+        var games = new Dictionary<int, SteamGame>();
+        foreach (var library in GetLibraryPaths())
+        {
+            var steamapps = Path.Combine(library, "steamapps");
+            if (!Directory.Exists(steamapps))
+                continue;
+
+            string[] manifests;
+            try
+            {
+                manifests = Directory.GetFiles(steamapps, "appmanifest_*.acf");
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var manifest in manifests)
+            {
+                try
+                {
+                    var text = File.ReadAllText(manifest);
+                    var appIdText = ReadAcfValue(text, "appid");
+                    var name = ReadAcfValue(text, "name");
+                    var installDir = ReadAcfValue(text, "installdir");
+                    if (!int.TryParse(appIdText, out var appId) ||
+                        string.IsNullOrWhiteSpace(name) ||
+                        string.IsNullOrWhiteSpace(installDir))
+                        continue;
+                    if (NonGameNames.Any(n => name.Contains(n, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+
+                    games[appId] = new SteamGame(appId, name, library, installDir);
+                }
+                catch
+                {
+                    // Manifeste illisible : on passe au suivant.
+                }
+            }
+        }
+        return games.Values.OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string? ReadAcfValue(string text, string key)
+    {
+        var match = Regex.Match(text, "\"" + Regex.Escape(key) + "\"\\s+\"([^\"]*)\"",
+            RegexOptions.IgnoreCase);
+        return match.Success ? match.Groups[1].Value : null;
+    }
+
+    public static string? FindGameExecutable(SteamGame game)
+    {
+        var folder = Path.Combine(game.LibraryPath, "steamapps", "common", game.InstallDir);
+        if (!Directory.Exists(folder))
+            return null;
+
+        string[] excluded =
+        {
+            "crash", "uninstall", "setup", "redist", "vcredist",
+            "dxsetup", "unitycrashhandler", "easyanticheat", "battleye"
+        };
+
+        try
+        {
+            var candidates = new List<string>();
+            candidates.AddRange(Directory.GetFiles(folder, "*.exe", SearchOption.TopDirectoryOnly));
+            foreach (var sub in Directory.GetDirectories(folder))
+            {
+                try
+                {
+                    candidates.AddRange(Directory.GetFiles(sub, "*.exe", SearchOption.TopDirectoryOnly));
+                }
+                catch
+                {
+                    // Sous-dossier illisible : ignoré.
+                }
+            }
+
+            return candidates
+                .Where(f => !excluded.Any(e =>
+                    Path.GetFileName(f).Contains(e, StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(f => new FileInfo(f).Length)
+                .FirstOrDefault();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}
+
 public sealed class AudioVolumeRequest
 {
     public float Volume { get; set; }
@@ -170,10 +939,10 @@ public static class PcActions
         });
     }
 
-    public static bool TryOpenApp(string? path, out string message)
+    public static bool TryValidateAppPath(string? path, out string candidate, out string message)
     {
         message = "";
-        var candidate = (path ?? "").Trim().Trim('"');
+        candidate = (path ?? "").Trim().Trim('"');
 
         if (candidate.Length == 0 || candidate.Length > 512)
         {
@@ -201,6 +970,14 @@ public static class PcActions
             message = "Fichier introuvable sur le PC : vérifie le chemin du widget.";
             return false;
         }
+
+        return true;
+    }
+
+    public static bool TryOpenApp(string? path, out string message)
+    {
+        if (!TryValidateAppPath(path, out var candidate, out message))
+            return false;
 
         try
         {
@@ -695,10 +1472,13 @@ public static class Dashboard
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <meta name="theme-color" content="#080910">
                 <title>__TITLE__ — NOVA'S PANEL</title>
+                <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 3 56 17v30L32 61 8 47V17Z' fill='%23111321' stroke='%23a855f7' stroke-width='4'/%3E%3Cpath d='M22 44V20l20 24V20' fill='none' stroke='%2300d9ff' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
                 <style>
                     *{box-sizing:border-box}
                     body{margin:0;padding:22px;min-height:100vh;color:#f8f8ff;background:radial-gradient(ellipse at 12% 0%,#30134b 0%,transparent 42%),radial-gradient(ellipse at 92% 10%,#063449 0%,transparent 36%),#080910;font-family:Arial,sans-serif}
                     main{max-width:980px;margin:auto}
+                    .brand{display:flex;align-items:center;gap:13px}
+                    .nova-logo{width:52px;height:52px;border-radius:14px;object-fit:cover;filter:drop-shadow(0 0 10px rgba(168,85,247,.65))}
                     h1{font-size:29px;letter-spacing:1px;background:linear-gradient(90deg,#bd55ff,#00d9ff);-webkit-background-clip:text;background-clip:text;color:transparent;margin-bottom:6px}
                     h2{font-size:25px;margin:12px 0}
                     h3{margin:8px 0;color:#e5c9ff}
@@ -738,7 +1518,7 @@ public static class Dashboard
             </head>
             <body>
                 <main>
-                    <h1>✦ NOVA'S PANEL</h1>
+                    <div class="brand"><img class="nova-logo" src="/assets/nova-logo.webp" alt="Logo NOVA"><h1>NOVA'S PANEL</h1></div>
                     <p class="eyebrow">PC CONTROL CENTER · RGB EDITION</p>
                     <nav class="nav">
                         <a href="/">Accueil</a>
@@ -748,6 +1528,31 @@ public static class Dashboard
                     </nav>
                     __CONTENT__
                 </main>
+                <script>
+                (function(){
+                    const originalFetch = window.fetch.bind(window);
+                    window.fetch = async function(url, options){
+                        let response = await originalFetch(url, options);
+                        if (response.status === 401) {
+                            try {
+                                const data = await response.clone().json();
+                                if (data && data.pinRequired) {
+                                    const pin = prompt("Code PIN requis pour contrôler le panneau :");
+                                    if (pin) {
+                                        const login = await originalFetch('/api/security/login', {
+                                            method: 'POST',
+                                            headers: {'Content-Type':'application/json'},
+                                            body: JSON.stringify({pin: pin})
+                                        });
+                                        if (login.ok) response = await originalFetch(url, options);
+                                    }
+                                }
+                            } catch {}
+                        }
+                        return response;
+                    };
+                })();
+                </script>
             </body>
             </html>
             """;
@@ -813,44 +1618,49 @@ public static class MonitorData
                 Math.Round(memory.ullTotalPhys / 1024d / 1024d / 1024d, 1));
     }
 
+    private static readonly object GpuLock = new();
+    private static Computer? _gpuComputer;
+
     public static (string Name, double? Load, double? Temperature) GetGpu()
     {
         string name = "GPU non détecté";
         double? load = null;
         double? temperature = null;
 
-        try
+        lock (GpuLock)
         {
-            var computer = new Computer
+            try
             {
-                IsGpuEnabled = true
-            };
-            computer.Open();
-            foreach (var hardware in computer.Hardware)
-            {
-                if (hardware.HardwareType != HardwareType.GpuAmd &&
-                    hardware.HardwareType != HardwareType.GpuNvidia &&
-                    hardware.HardwareType != HardwareType.GpuIntel)
-                    continue;
-
-                hardware.Update();
-                name = hardware.Name;
-                foreach (var sensor in hardware.Sensors)
+                _gpuComputer ??= new Computer { IsGpuEnabled = true };
+                if (!_gpuComputer.Hardware.Any())
+                    _gpuComputer.Open();
+                foreach (var hardware in _gpuComputer.Hardware)
                 {
-                    if (sensor.Value is null) continue;
-                    if (sensor.SensorType == SensorType.Load &&
-                        (sensor.Name.Contains("GPU Core", StringComparison.OrdinalIgnoreCase) || load is null))
-                        load = Math.Round(sensor.Value.Value, 1);
-                    if (sensor.SensorType == SensorType.Temperature &&
-                        (sensor.Name.Contains("GPU", StringComparison.OrdinalIgnoreCase) || temperature is null))
-                        temperature = Math.Round(sensor.Value.Value, 1);
+                    if (hardware.HardwareType != HardwareType.GpuAmd &&
+                        hardware.HardwareType != HardwareType.GpuNvidia &&
+                        hardware.HardwareType != HardwareType.GpuIntel)
+                        continue;
+
+                    hardware.Update();
+                    name = hardware.Name;
+                    foreach (var sensor in hardware.Sensors)
+                    {
+                        if (sensor.Value is null) continue;
+                        if (sensor.SensorType == SensorType.Load &&
+                            (sensor.Name.Contains("GPU Core", StringComparison.OrdinalIgnoreCase) || load is null))
+                            load = Math.Round(sensor.Value.Value, 1);
+                        if (sensor.SensorType == SensorType.Temperature &&
+                            (sensor.Name.Contains("GPU", StringComparison.OrdinalIgnoreCase) || temperature is null))
+                            temperature = Math.Round(sensor.Value.Value, 1);
+                    }
                 }
             }
-            computer.Close();
-        }
-        catch
-        {
-            // Certains pilotes ne publient pas tous les capteurs : les champs restent indisponibles.
+            catch
+            {
+                // Certains pilotes ne publient pas tous les capteurs : les champs restent indisponibles.
+                try { _gpuComputer?.Close(); } catch { }
+                _gpuComputer = null;
+            }
         }
 
         return (name, load, temperature);
